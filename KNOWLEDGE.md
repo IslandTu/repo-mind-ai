@@ -179,4 +179,95 @@ def health():
 
 ---
 
-## P1 数据层（待补充）
+## P1 数据层
+
+### K10. 为什么要用 ORM？SQLAlchemy 是什么？
+
+数据库里存的是**表、行、列**；Python 代码里是**类、对象、属性**。这两套世界是脱节的——数据库不认识你的 Python 对象，你也不想手写 SQL 字符串。
+
+**ORM（Object-Relational Mapping，对象关系映射）= 中间的翻译官**：
+
+| 数据库 | Python ORM | 例子 |
+|---|---|---|
+| 表（table） | 类（class） | `class Repository` |
+| 行（row） | 对象实例 | `repo = Repository(name="...")` |
+| 列（column） | 类属性 | `id: Mapped[int]` |
+| 主键 / 唯一 / 索引 | `mapped_column` 参数 | `primary_key=True` |
+
+好处：操作数据库时**操作对象而不是写 SQL**；换数据库不用改业务代码（同一套代码连 SQLite / PostgreSQL 都行）。
+
+**SQLAlchemy 是整个数据层的最底层组件**：它负责"Python 对象 ↔ 数据库行"的翻译，以及连接管理。本项目用它 + SQLite。
+
+### K11. SQLAlchemy 三件套：engine / SessionLocal / get_db
+
+| 组件 | 是什么 | 何时用 |
+|---|---|---|
+| **engine** | 连接池：应用跟数据库对话的入口 | 启动时创建**一次**，管理连接 |
+| **SessionLocal** | 会话工厂（不是会话本身） | 每次请求调 `SessionLocal()` 拿**一个新会话** |
+| **get_db()** | FastAPI 的依赖注入函数 | 路由里 `db: Session = Depends(get_db)` |
+
+**为什么 Session 不能全局共用？** Session 内部有"脏跟踪"（记录你改过哪些对象，提交时一起刷进库）。如果多个请求共用一个，一个请求的改动会串到另一个请求——所以每次请求都要新建。
+
+**`get_db()` 为什么是个生成器、还要 try/finally？**
+
+```python
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db        # 把"唯一一个会话"交给路由用
+    finally:
+        db.close()      # 路由用完(或抛异常)必然执行——保证连接不泄漏
+```
+
+`finally` 的妙处：**无论路由正常返回还是中途抛异常，会话都会被关掉**。FastAPI 的 `Depends(get_db)` 会自动调用 `next()` 拿 yield 出的 db、用完后再让生成器走完 finally。这就是"路由不需要记着关数据库"的秘诀。
+
+### K12. `Mapped[...]` vs `mapped_column(...)`，以及 Base 继承
+
+**`Mapped[...]` 是类型标注，`mapped_column(...)` 是列定义**——两回事：
+
+```python
+id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+#    ^^^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+#   ① 类型标注(说这列是啥)      ② 列定义(设主键/默认值/约束/索引)
+```
+
+- `Mapped[str]`：告诉 Python（和 SQLAlchemy）这列的类型。SQLAlchemy 用它推断该用 `String`、`Integer` 还是别的。给 IDE 的类型提示用。
+- `mapped_column(...)`：真正的数据库列设置——主键、可空、唯一、索引、默认值。可以只写 `Mapped[str]` 不写 `mapped_column`，SQLAlchemy 会推断默认列设置；但想设主键/约束就必须配上它。
+
+**为什么要 `class Repository(Base):`？**
+
+`Base(DeclarativeBase)` 是 SQLAlchemy 的"登记处"。它用**元类（metaclass）魔法**：当你定义一个继承它的子类时，自动扫描类属性，发现 `Mapped[...]` 就注册成一张表的列。最后 `Base.metadata.create_all(engine)` 就知道要建哪些表。
+
+不继承 `Base` 的类对 SQLAlchemy 来说只是普通 Python 类——不会被建表。
+
+### K13. `uuid.uuid4`（函数体）vs `uuid.uuid4()`（调用）——可怕的默认值坑
+
+```python
+id: Mapped[uuid.UUID] = mapped_column(... , default=uuid.uuid4)      # ✅ 每次插入都重新生成
+id: Mapped[uuid.UUID] = mapped_column(... , default=uuid.uuid4())    # ❌ 只求值一次, 所有行同一 id
+```
+
+- `default=uuid.uuid4`（不带括号）：传的是**函数本身**，SQLAlchemy 在每次插入新行时才调用它 → 每行一个不同 UUID。
+- `default=uuid.uuid4()`（带括号）：在**定义模型时**就调用了，产出一个固定的 UUID 对象 → 所有行都是同一个 id！这是经典的"可变默认值"坑（Python 函数默认参数的兄弟问题）。
+
+> 延伸：如果默认值是可变对象（比如 `list`），直接写 `default=[]`（空列表对象）比 `default=list`（工厂）也更危险——同理会共享同一个对象。规则：**默认值传"能产生值的工厂函数"，而不是值本身**。
+
+### K14. `server_default` vs `default`（default 各种变体的区分）
+
+| 写法 | 什么时候取值 | 谁填的 |
+|---|---|---|
+| `default=func.now()` | Python 端插入时 | ORM 生成 SQL 前调用 |
+| `server_default=func.now()` | 数据库端 | 建表 DDL 里带 DEFAULT，落库时数据库填 |
+| `onupdate=func.now()` | 更新行时 | ORM 生成 UPDATE SQL 时 |
+
+本项目 `created_at` 用了 `server_default`：让数据库管时间，即使绕过 ORM 直接插 SQL，时间也会自动填上。
+
+### K15. UUID vs 自增整数做主键
+
+| | 自增整数（`id: Mapped[int]`） | UUID（`id: Mapped[uuid.UUID]`） |
+|---|---|---|
+| 优势 | 小、快、可预测 | 全局唯一、分布式友好、不会暴露记录数 |
+| 劣势 | 跨库合并会撞、暴露记录条数 | 大一点、不可预测、调试不便 |
+| 本项目 | — | ✅ 同参考项目，预留给跨系统合并 |
+
+面试常问"你为什么不用自增整数？"——答：微服务/跨系统场景，自增整数在多个服务各自计数时会产生重复 id，而 UUID 全局唯一，天然适合分布式的数据合并。

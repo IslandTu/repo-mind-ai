@@ -7,10 +7,11 @@
 | 阶段 | 内容 | 状态 |
 |------|------|------|
 | P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 + /docs /redoc 离线文档 | ✅ 完成 |
+| P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | 🚧 进行中（地基已通） |
 
 ## 技术栈
 
-- 后端：Python 3.13 + FastAPI + uvicorn + uv（环境与依赖管理）
+- 后端：Python 3.13 + FastAPI + uvicorn + uv（环境与依赖管理）+ SQLAlchemy 2 + SQLite
 
 ## 目录结构
 
@@ -26,6 +27,11 @@ repo-mind-ai/
     └── app/             # 应用代码
         ├── __init__.py     # 包标记（空文件）
         ├── main.py         # FastAPI 入口：路由 + /static 挂载 + 离线版 /docs、/redoc
+        ├── core/           # 配置
+        │   └── config.py   # Settings：database_url 等（读 .env）
+        ├── db/             # 数据层
+        │   ├── session.py  # 三件套：engine + SessionLocal + get_db
+        │   └── models.py   # ORM 模型（Repository 等）
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
             └── redoc/      # ReDoc 资源（redoc.standalone.js）
@@ -126,3 +132,45 @@ curl -fL -o app/static/swagger-ui/swagger-ui.css    https://registry.npmmirror.c
 **验证**：`/docs` 与 `/redoc` 返回的 HTML 中**外网域名均为空**，只引用 `/static/...` 本地资源；`/api/health`、`/openapi.json` 正常。
 
 **踩过的坑**：上一轮 8001 测试服务器没杀干净，导致本次验证打到旧进程、测出错结果（feat. 残留进程困惑）。正确做法：用 `netstat -ano | grep ":8001"` 找到真实 PID 再 `taskkill /F /PID`。
+
+### P1 · Day 1：搭建 SQLAlchemy 数据层（SQLite）
+
+**背景**：项目要对接 GitHub，Issue / PR / CI 数据必须落盘，先搭数据层（连接中枢 + 数据模型）。
+
+**装了什么**：
+
+```bash
+cd backend
+uv add "sqlalchemy>=2.0"      # Python 主流 ORM（操作对象代替写 SQL）
+uv add "pydantic-settings"    # 配置读取（环境变量 + .env）
+```
+
+**做了什么**：
+
+1. **`app/core/config.py`**：`Settings` 类，读 `database_url`（默认 `sqlite:///./repo_mind.db`），支持 `.env` 覆盖。项目配置的"中枢"。
+2. **`app/db/session.py`**：数据层三件套——
+   - `engine`：连接池（启动建一次）
+   - `SessionLocal`：会话工厂（每次请求拿新会话）
+   - `get_db()`：FastAPI 依赖注入，`yield db` + `finally: db.close()`，保证会话用完必关
+3. **`app/db/models.py`**：第一个 ORM 模型 `Repository`（继承 `Base`）。字段：
+   - `id`：UUID 主键（`Uuid(as_uuid=True)`，`default=uuid.uuid4`）
+   - `name` / `owner`：字符串，带索引，非空
+   - `created_at`：`server_default=func.now()`，让数据库填时间
+   - `last_sync_at`：可空，还没同步过 = None
+
+**验证**（无需 web 接口，脚本验证）：
+
+```bash
+cd backend
+uv run python -c "
+import app.db.models                # 先 import 模型, 建表才知道有哪些"表"
+from app.db.session import engine, Base
+Base.metadata.create_all(engine)    # 按已继承 Base 的模型建表
+from sqlalchemy import inspect
+print('已有表:', inspect(engine).get_table_names())
+"
+```
+
+结果：表 `repositories` 建成；插入一条 `Repository(name='repo-mind-ai', owner='IslandTu')` 成功，`id` 自动生成为 UUID；查询能查出，`created_at` 由数据库自动填充，`last_sync_at=None`。
+
+**知识点**：ORM、三件套、Mapped vs mapped_column、Base 继承、UUID 主键、server_default vs default——见 KNOWLEDGE.md K10-K12。

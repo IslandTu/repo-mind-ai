@@ -1,3 +1,12 @@
+"""
+应用入口：创建 FastAPI 实例，挂载静态资源，注册业务路由。
+
+启动方式：`uv run uvicorn app.main:app --reload`（见 K3 的 uvicorn 语法解读）。
+分为三类路由：
+1. 文档类（/docs、/redoc）：离线版 API 文档页，见 K6。
+2. 静态资源（/static）：Swagger/ReDoc 的 js/css 文件服务器，见 K9。
+3. 业务类（/、/api/health）：真正的接口，后续的 GitHub/分析接口都挂在这里。
+"""
 from pathlib import Path
 
 from fastapi import FastAPI
