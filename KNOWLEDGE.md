@@ -143,6 +143,40 @@ def health():
 
 **一句话**：bash 不是 git 的东西，也不是"脚本命令"本身。bash 是一种 **shell（命令行解释器程序）**；Git Bash 只是够着放在 Windows 上的一个 bash，方便你用 Unix 风格的命令。
 
+### K8. `include_in_schema=False` 是干什么的？
+
+**背景：FastAPI 会自动生成"接口清单"（OpenAPI schema）**。每写一条 `@app.get(...)` 路由，FastAPI 都会自动把它登记进 `/openapi.json`——里面记录每个接口的方法、路径、参数、返回类型等。**Swagger UI（/docs）和 ReDoc（/redoc）都是读取这份 JSON 来渲染页面的**。
+
+**`include_in_schema=False` 的意思是"这个接口别进清单，但照样能用"**（实测：加了它的 `/docs`、`/redoc` 不在 `/openapi.json` 里，访问仍返回 200）：
+
+- **不影响路由本身**：请求照常命中、正常返回。
+- **只影响文档**：`/openapi.json`、以及 /docs、/redoc 页面里都看不到它。
+
+**为什么我们的 `/docs` 路由自己必须排除？**
+- `/docs` 路由本身也是一个接口（返回 Swagger UI 的 HTML 页面）。
+- 若不加排除，清单里就会多出 `GET /docs` 这条——可 `/docs` 恰恰是拿来展示清单的页面，等于"清单把自己也登记进去了"，即噪音又是逻辑上的套娃。
+- 它本质是开发期说明页，不是业务 API，不该出现在对外文档里。
+
+**常见用途**：把**不属于业务接口**的东西藏出文档——文档页本身（`/docs`、`/redoc`、`/openapi.json`）、内部健康检查、调试接口。对比区分：
+- `include_in_schema=False` = 单个接口不入清单，但还能访问；
+- `docs_url=None` = 整页关闭自带的 /docs（我们配了它来自写 /docs 路由，K6）。
+- 两者是**不同维度**：一个管"进不进清单"，一个管"开不开整页"。
+
+### K9. `@app.get()` 与 `app.mount()`：两种"路由"有什么不同？
+
+两个都注册进了 `app.routes`（打印路由列表时能看到 `/static` 也躺在里面），但它们是**两种不同的路由类型**：
+
+| | `@app.get("/api/health")` | `app.mount("/static", StaticFiles(...))` |
+|---|---|---|
+| 类型 | **路径操作**（path operation） | **挂载子应用**（mounted sub-app） |
+| 背后是什么 | 绑定你的一个 Python 函数 | 把整个 `/static` 前缀整体交给**另一个 App** 处理 |
+| 出现在 OpenAPI 清单？ | ✅ | ❌（K8 那套文档逻辑不适用） |
+| 参数校验 / 依赖注入 / JSON 序列化 | ✅ 有 | ❌ 没有（原样发文件） |
+| 方法 | 明确区分（GET/POST/...） | 不区分，任何方法都交给子应用 |
+| URL | 固定的一条路径 | `/static` 后面可以接**任意子路径** |
+
+**为什么这么设计？** 接口路由做的是"业务逻辑"：收到请求 → 校验 → 算 → 返回，所以需要函数、校验、序列化这套。挂载做的是"整段转交"：把一个 URL 前缀整体租给另一个应用（`StaticFiles` 是个文件服务器小应用），让它自己处理剩余路径。FastAPI 本身也是 ASGI 应用，理论上也能 `app.mount("/sub", another_fastapi_app)`——嵌套 API / 微服务才用得上，先知道有这回事。
+
 ---
 
 ## P1 数据层（待补充）

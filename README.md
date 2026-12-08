@@ -6,7 +6,7 @@
 
 | 阶段 | 内容 | 状态 |
 |------|------|------|
-| P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 | 🚧 进行中（环境已就绪，接口待写） |
+| P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 + /docs /redoc 离线文档 | ✅ 完成 |
 
 ## 技术栈
 
@@ -26,8 +26,9 @@ repo-mind-ai/
     └── app/             # 应用代码
         ├── __init__.py     # 包标记（空文件）
         ├── main.py         # FastAPI 入口：路由 + /static 挂载 + 离线版 /docs、/redoc
-        ├── static/swagger-ui/  # Swagger UI 离线资源（bundle.js + css）
-        └── static/redoc/       # ReDoc 离线资源（redoc.standalone.js）
+        └── static/         # 离线文档页的静态资源
+            ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
+            └── redoc/      # ReDoc 资源（redoc.standalone.js）
 ```
 
 ## 快速开始
