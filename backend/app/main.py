@@ -7,11 +7,14 @@
 2. 静态资源（/static）：Swagger/ReDoc 的 js/css 文件服务器，见 K9。
 3. 业务类（/、/api/health）：真正的接口，后续的 GitHub/分析接口都挂在这里。
 """
+
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
+
+from app.api.routes import repos
 
 # 静态资源目录：相对本文件（app/main.py）定位，
 # 无论从哪个目录启动 uvicorn 都能找到，不依赖"当前工作目录"（见 K6）
@@ -25,6 +28,7 @@ app = FastAPI(docs_url=None, redoc_url=None)
 # 挂载"文件服务器"：网址 /static/xxx -> 磁盘上的 app/static/xxx。
 # 静态文件（js / css / 图片）不需要后端计算，原样发给浏览器即可
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.include_router(repos.router, prefix="/api/repos", tags=["repos"])
 
 
 @app.get("/docs", include_in_schema=False)

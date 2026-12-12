@@ -271,3 +271,89 @@ id: Mapped[uuid.UUID] = mapped_column(... , default=uuid.uuid4())    # ❌ 只�
 | 本项目 | — | ✅ 同参考项目，预留给跨系统合并 |
 
 面试常问"你为什么不用自增整数？"——答：微服务/跨系统场景，自增整数在多个服务各自计数时会产生重复 id，而 UUID 全局唯一，天然适合分布式的数据合并。
+
+---
+
+## P2 API 层
+
+### K16. 三层分层：models / schemas / routes 各干各的
+
+参考项目把"数据"拆成三层文件，职责完全分离：
+
+| 层 | 文件 | 管什么 | 类比 |
+|---|---|---|---|
+| **models** | `app/db/models.py` | 数据库表**怎么存**（列/主键/索引） | 仓库的账本 |
+| **schemas** | `app/schemas/*.py` | 接口收发数据的**形状**（校验入参/过滤出参） | 门卫查身份证 |
+| **routes** | `app/api/routes/*.py` | URL 对应什么**逻辑**（路由绑定函数） | 前台接待员 |
+
+**核心教训（P2 实际踩的坑）**：`schemas` 和 `models` 是两个世界，`db.add()` 只认识 models（ORM 对象），不认识 schemas（Pydantic 对象）。中间必须做一次转换：
+
+```python
+# 请求进来了 — payload 是 RepoCreate（Pydantic）
+repo = Repository(name=payload.name, owner=payload.owner)  # 快递单 → 入库对象
+db.add(repo)   # 现在 add 的是 ORM 对象，OK
+```
+
+**为什么分开？** ORM 对象塞满了数据库细节（`id`、`created_at`），不想全部吐给前端；前端传来的字段也不想全存进库。中间加一层"翻译"，两边各管各的。
+
+### K17. `APIRouter` vs `FastAPI`：为什么每个模块都用 `router = APIRouter()`
+
+| | `FastAPI()` | `APIRouter()` |
+|---|---|---|
+| 是什么 | 整个应用 | 一个"路由组件" |
+| 放哪 | `main.py` 一个 | 每个业务模块一个 |
+| 能不能 include | 启动入口 | 被 `app.include_router()` 挂载 |
+
+```python
+# 每个路由模块开头：
+router = APIRouter()
+
+@router.post("")            # 注意：空字符串路径
+def create_repo(...): ...
+
+# main.py 统一挂载：
+app.include_router(repos.router, prefix="/api/repos", tags=["repos"])
+```
+
+**P2 踩的坑**：`prefix` 会自动拼在 router 内**每条**路径前面。我如果 router 内写死 `/api/repos`，实际 URL 就变 `/api/repos/api/repos`。所以 router 内要写**相对 prefix 的路径**：
+- 对应前缀本身（列表/创建）→ `""`（空字符串）
+- 对应前缀之下（单个操作）→ `"/{repo_id}"`
+
+**`prefix` / `tags` 各管什么**：prefix 统一加 URL 前缀；tags 在 /docs 里按标签分组显示（`repos`、`issues`…）。
+
+### K18. `db.get()` vs `db.query().filter()`：查单个记录的正解
+
+P2 最隐蔽的坑——**`.filter()` 返回的不是记录，是 Query 对象**：
+
+```python
+repo = db.query(Repository).filter(Repository.id == repo_id)  # ← 错！这是"还没执行的查询"
+if not repo:   # ← Query 对象永远 truthy, 这个 404 永远不触发
+```
+
+正确写法两选一：
+
+```python
+# 写法一（SQLAlchemy 2.0 推荐·最简洁）：按主键查
+repo = db.get(Repository, repo_id)
+
+# 写法二（等价的"传统 QR"）：必须 .first() 才拿记录
+repo = db.query(Repository).filter(Repository.id == repo_id).first()
+
+if repo is None:              # 意识到"可能查不到"用 None 判断
+    raise HTTPException(status_code=404, detail="仓库不存在")
+```
+
+**一个连锁坑**：`repo_id` 不写类型注解 `repo_id: UUID` 时，FastAPI 把它当**字符串**传进来 → 喂给 `Uuid` 列 → `AttributeError: 'str' object has no attribute 'hex'`。写上 `: UUID` 注解后，FastAPI 自动校验（非法 UUID 返回 422）并转成 UUID 类型。
+
+### K19. 状态码速查：HTTPException 与 status_code
+
+P2 里我们自己抛了 404，FastAPI 自动抛了 422，DELETE 指定了 204——三个状态码都值得记住：
+
+| 状态码 | 含义 | 谁抛的 | 什么时候 |
+|---|---|---|---|
+| **200** | 成功，带响应体 | 默认 | GET/POST 成功 |
+| **204** | 成功，**无**响应体 | `status_code=204` | 删除成功（Rest 惯例） |
+| **404** | 找不到资源 | `raise HTTPException(404, ...)` | 查 id 不存在 |
+| **422** | 参数校验失败 | FastAPI 自动 | 类型不匹配、缺字段（如非法 UUID） |
+
+`HTTPException` 是什么：FastAPI 内置的"中断请求 + 返回标准错误"机制。`raise` 它后面的代码不执行，响应体统一为 `{"detail": "...你写的文案"}`。这是 FastAPI 推荐的错误处理姿势，不用自己拼 JSON。

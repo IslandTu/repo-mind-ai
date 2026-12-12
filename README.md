@@ -7,7 +7,8 @@
 | 阶段 | 内容 | 状态 |
 |------|------|------|
 | P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 + /docs /redoc 离线文档 | ✅ 完成 |
-| P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | 🚧 进行中（地基已通） |
+| P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | ✅ 完成 |
+| P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
 
 ## 技术栈
 
@@ -26,12 +27,17 @@ repo-mind-ai/
     ├── .venv/           # 虚拟环境（uv 自动管理，不提交 git）
     └── app/             # 应用代码
         ├── __init__.py     # 包标记（空文件）
-        ├── main.py         # FastAPI 入口：路由 + /static 挂载 + 离线版 /docs、/redoc
+        ├── main.py         # FastAPI 入口：路由挂载 + /static 挂载 + 离线文档
         ├── core/           # 配置
         │   └── config.py   # Settings：database_url 等（读 .env）
         ├── db/             # 数据层
         │   ├── session.py  # 三件套：engine + SessionLocal + get_db
         │   └── models.py   # ORM 模型（Repository 等）
+        ├── schemas/        # Pydantic：接口收发数据的"形状"
+        │   └── repos.py    # RepoCreate（请求）/ RepoResponse（响应）
+        ├── api/            # API 层
+        │   └── routes/     # APIRouter 路由模块
+        │       └── repos.py    # /api/repos 增删查接口
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
             └── redoc/      # ReDoc 资源（redoc.standalone.js）
@@ -174,3 +180,41 @@ print('已有表:', inspect(engine).get_table_names())
 结果：表 `repositories` 建成；插入一条 `Repository(name='repo-mind-ai', owner='IslandTu')` 成功，`id` 自动生成为 UUID；查询能查出，`created_at` 由数据库自动填充，`last_sync_at=None`。
 
 **知识点**：ORM、三件套、Mapped vs mapped_column、Base 继承、UUID 主键、server_default vs default——见 KNOWLEDGE.md K10-K12。
+
+### P2 · Day 1：API 层——Repository 的 CRUD 接口
+
+**背景**：数据层建好了，现在给它套一层 HTTP 接口，让前端能增删查仓库。
+
+**做了什么**：新增三个文件/改动，把"请求 → 注入会话 → 查库 → Pydantic 序列化 → 返回 JSON"全链路打通：
+
+1. **`app/schemas/repos.py`**：Pydantic 模型两个——`RepoCreate`（请求：name/owner）+ `RepoResponse`（响应：id/name/owner/created_at/last_sync_at，`model_config={"from_attributes": True}` 允许从 ORM 对象构造）。
+2. **`app/api/routes/repos.py`**：`router = APIRouter()`，四个接口——
+   - `POST ""`：接收 `RepoCreate` → 转成 `Repository` → 入库存 U 后返回
+   - `GET ""`：查全部仓库
+   - `GET "/{repo_id}"`：按 UUID 查单个，找不到 404
+   - `DELETE "/{repo_id}"`：删除（`status_code=204`），找不到 404
+3. **`app/main.py`**：`app.include_router(repos.router, prefix="/api/repos", tags=["repos"])`。
+
+**没装新依赖**：APIRouter / Depends / pydantic 都随 FastAPI 自带。
+
+**踩过的 6 个坑（本轮核心收获）**：
+
+- **① 路径重复**：router 内路径 + `prefix` 会拼成「前缀 + 每条路径」→ 我在 router 里写了 `/api/repos`、main 里又加 `prefix="/api/repos"`，实际 URL 变成 `/api/repos/api/repos`。修复：router 内写相对路径 `""` / `"/{repo_id}"`。
+- **② `db.add(payload)` 崩**：`UnmappedInstanceError: 'RepoCreate' is not mapped`——payload 是 Pydantic 模型不是 ORM 模型，需要先转 `Repository(name=payload.name, ...)` 再 add。
+- **③ 没写 return**：create_repo 没有 `return repo`，Python 缺省返回 None → 接口返回 200 null。
+- **④ `db.refresh()` 缺参**：必须传实例 `db.refresh(repo)`，不传直接 TypeError（DELETE 里传了都没用，删除后无物可刷，直接删掉该行）。
+- **⑤ `filter()` 不是结果**：`.filter()` 返回 Query 对象不是记录，得 `.first()`；`if not repo` 对 Query 永远 truthy → 404 失效。改用更简洁的 `db.get(Repository, repo_id)`（2.0 按主键查）。
+- **⑥ `repo_id` 没写类型**：FastAPI 把它当字符串传给 `Uuid` 列 → `AttributeError: 'str' object has no attribute 'hex'`。加 `repo_id: UUID` 注解后，FastAPI 自动校验（非法 UUID 返回 422）。
+
+**验证**（curl 实测，全部通过）：
+
+```
+GET  /api/repos                          → 200  空列表/已有数据
+POST /api/repos {"name":"hello","owner":"me"} → 200  返回含 id/created_at
+GET  /api/repos/{id}                     → 200  查到记录
+DELETE /api/repos/{id}                   → 204  删除成功（无响应体）
+再 GET 同 id                             → 404  {"detail":"仓库不存在"}
+非法 UUID /api/repos/not-a-uuid          → 422  参数校验失败
+```
+
+**知识点**：APIRouter 三层分层、schemas vs models、db.get vs query、422/404、status_code——见 KNOWLEDGE.md K16-K18。
