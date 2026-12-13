@@ -357,3 +357,58 @@ P2 里我们自己抛了 404，FastAPI 自动抛了 422，DELETE 指定了 204�
 | **422** | 参数校验失败 | FastAPI 自动 | 类型不匹配、缺字段（如非法 UUID） |
 
 `HTTPException` 是什么：FastAPI 内置的"中断请求 + 返回标准错误"机制。`raise` 它后面的代码不执行，响应体统一为 `{"detail": "...你写的文案"}`。这是 FastAPI 推荐的错误处理姿势，不用自己拼 JSON。
+
+---
+
+## P3 GitHub 集成
+
+### K20. httpx vs requests：为什么异步项目选 httpx
+
+`requests` 是全 Python 世界最常用的 HTTP 库，但它有个致命短板——**同步**。发一个请求时整个线程卡住等响应，期间啥也干不了。而 FastAPI 是 async 应用，一个接口里慢慢等 GitHub 响应时，其他请求需要继续被处理。
+
+**httpx 是 requests 的"异步孪生兄弟"**：API 几乎一样，但支持 `async/await`。选型的核心思维：**你的应用是异步的，HTTP 客户端也要是异步的**，否则一个慢请求会阻塞整条事件循环（事件循环 = 应用处理请求的主线程，卡住 = 所有人排队）。
+
+```python
+# 同步（requests，阻塞）
+response = requests.get(url)          # 这行不返回，后面全部停滞
+
+# 异步（httpx，后台等待）
+async with httpx.AsyncClient() as client:     # 自动管理连接池
+    response = await client.get(url, params={...})   # 等的时候其他请求照常处理
+```
+
+`async with`：请求结束自动释放连接，不会泄漏。`response.raise_for_status()`：4xx/5xx 直接抛异常，不用调用方自己 if 判断。
+
+### K21. GitHub REST API：URL 就是资源的地址
+
+GitHub 对公开仓库开放 REST API，核心心智：**"URL 描述资源，方法描述操作"**。
+
+| URL | 返回 |
+|---|---|
+| `GET /repos/{owner}/{repo}/issues` | Issue 列表 |
+| `GET /repos/{owner}/{repo}/pulls` | PR 列表 |
+| `GET /repos/{owner}/{repo}/actions/runs` | CI 记录 |
+
+**最经典的坑（P3 实测）**：GitHub 把 **PR 实现成一种"特殊的 Issue"**（内部共享同一套编号），所以 `/issues` 返回的列表里**混进 PR**。判断方法：PR 条目身上会带 `pull_request` 字段，真 Issue 没有。
+
+```python
+return [i for i in items if "pull_request" not in i]  # 过滤掉 PR，只留真 Issue
+```
+
+### K22. GitHubClient 的"三件式"设计
+
+参考项目和我们的 `client.py` 都遵循一个"三层分离"：
+
+| 层 | 文件 | 只管一件事 | 类比 |
+|---|---|---|---|
+| 客户端 | `github/client.py` | 发 HTTP（拼 URL、带头、取 JSON） | 快递员 |
+| 加载器 | `github/issues.py` | 组织参数、调用 client、过滤结果 | 采购员 |
+| 同步服务 | `repos_sync.py` | 连数据库，upsert 入库 | 仓库管理员 |
+
+**请求头的三件事**（`_headers()` 里那三行都是干什么的）：
+
+1. `Accept: application/vnd.github+json` — 声明"我要官方 JSON 格式"。
+2. `X-GitHub-Api-Version: 2022-11-28` — 锁定 API 版本。GitHub API 会演进，不锁将来行为可能变；锁了保证稳定性。
+3. `Authorization: Bearer <token>` — 私有仓库认证。公开仓库可选，但要 `if self.token` 判断后再加，别传 None。
+
+核心思想：**"网络"和"业务"解耦**——以后要接 Gitee / 企业版 GitHub，只需要换 client 的 base_url 或实现一个新 client，上层 loader 不用动。

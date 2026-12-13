@@ -9,10 +9,11 @@
 | P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 + /docs /redoc 离线文档 | ✅ 完成 |
 | P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | ✅ 完成 |
 | P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
+| P3 GitHub | httpx 拉取公开仓库 Issue（GitHubClient + list_issues） | 🚧 进行中（P3-1 已通） |
 
 ## 技术栈
 
-- 后端：Python 3.13 + FastAPI + uvicorn + uv（环境与依赖管理）+ SQLAlchemy 2 + SQLite
+- 后端：Python 3.13 + FastAPI + uvicorn + uv（环境与依赖管理）+ SQLAlchemy 2 + SQLite + httpx（GitHub API）
 
 ## 目录结构
 
@@ -38,6 +39,10 @@ repo-mind-ai/
         ├── api/            # API 层
         │   └── routes/     # APIRouter 路由模块
         │       └── repos.py    # /api/repos 增删查接口
+        ├── services/       # 业务服务层
+        │   └── github/     # GitHub 集成
+        │       ├── client.py   # GitHubClient：发 HTTP（P3）
+        │       └── issues.py   # list_issues：拉取真实 Issue（P3）
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
             └── redoc/      # ReDoc 资源（redoc.standalone.js）
@@ -218,3 +223,37 @@ DELETE /api/repos/{id}                   → 204  删除成功（无响应体）
 ```
 
 **知识点**：APIRouter 三层分层、schemas vs models、db.get vs query、422/404、status_code——见 KNOWLEDGE.md K16-K18。
+
+### P3 · Day 1：GitHub 集成第一步——GitHubClient + 拉取真实 Issue
+
+**背景**：项目要接入 GitHub 数据。先建"取数地基"——一个能发 HTTP 请求到 GitHub API 的客户端，以及一个能拉真实 Issue 的加载器。这步只**取数**，入库在 P3-2 做。
+
+**装了什么**：
+
+```bash
+cd backend
+uv add httpx    # 类似 requests，但支持 async/await（FastAPI 项目必选）
+```
+
+**做了什么**：
+
+1. **`app/services/github/client.py`**：`GitHubClient` 类——
+   - `_headers()`：拼装请求头（`Accept` + `X-GitHub-Api-Version`，有 token 才加 `Authorization`）
+   - `async def get(path, params)`：封装 httpx GET，`raise_for_status()` + `.json()`
+2. **`app/services/github/issues.py`**：`list_issues(owner, repo, token, limit)`——调 client 拉 `/repos/{owner}/{repo}/issues`，**过滤掉混进来的 PR**（GitHub 把 PR 实现成特殊 Issue，会在/ issues 返回里混入，用 `"pull_request" not in i` 剔除）。
+
+**踩过的坑**：
+
+- **① `params={limit}` 是集合不是字典**：Python 的 `{}` 里单个裸表达式是 set，不是 dict，httpx 会报 TypeError。正确是 `params={"state": "all", "per_page": limit}`。
+- **② `_headers()` 写成 `{Authorization: Authorization}`**：dict 冒号左是 key，你要的 header 名是字符串 `"Authorization"`，不是变量名。正确写法 `headers = {...}; if self.token: headers["Authorization"] = f"Bearer {self.token}"`——顺便覆盖了"有/无 token 两种场景"。
+- **③ import 路径**：`GitHubClient` 定义在 `client.py`，要用 `from app.services.github.client import GitHubClient`，不能写 `from app.services.github import ...`（除非在 `__init__.py` 里 re-export）。
+- **④ 认识真实世界陷阱**：`octocat/Hello-World` 最近 5 条"issues"里有 3 条其实是 PR——这正是 P3 过滤器存在的意义。
+
+**验证**（脚本 + 真实网络）：
+
+- 无 token headers：`{'Accept': ..., 'X-GitHub-Api-Version': ...}`（2 项）
+- 有 token headers：多一行 `'Authorization': 'Bearer x'`
+- `list_issues('octocat','Hello-World', limit=5)` → 拉到真实 Issue（`#11911 open`），`number/state/title/created_at/user.login` 字段齐全
+- 混入的 PR 条数 = `0`
+
+**知识点**：httpx vs requests、GitHub REST API、GitHubClient 三层设计——见 KNOWLEDGE.md K20-K22。
