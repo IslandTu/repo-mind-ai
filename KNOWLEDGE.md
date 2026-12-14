@@ -412,3 +412,87 @@ return [i for i in items if "pull_request" not in i]  # 过滤掉 PR，只留真
 3. `Authorization: Bearer <token>` — 私有仓库认证。公开仓库可选，但要 `if self.token` 判断后再加，别传 None。
 
 核心思想：**"网络"和"业务"解耦**——以后要接 Gitee / 企业版 GitHub，只需要换 client 的 base_url 或实现一个新 client，上层 loader 不用动。
+
+### K23. 外键（ForeignKey）+ relationship：让两张表"有关系"
+
+**外键** = 在子表存一列(父表的主键)，表示"这条记录属于哪条"。`Issue` 属于某个 `Repository`：
+
+```python
+class Issue(Base):
+    repo_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("repositories.id"),  # 指向 repositories 表的 id 列
+        index=True,                      # 按 repo 查 issue 很频繁，建索引
+    )
+```
+
+- 数据库层面：`repo_id` 的值必须是 `repositories` 里真实存在的某行 id，否则数据库拒绝（引用完整性）。
+- **只有外键列还不够**——要真正"方便地拿关系"，加 `relationship()`：
+
+```python
+# Repository 类内:
+issues: Mapped[list["Issue"]] = relationship(back_populates="repo")
+# Issue 类内:
+repo: Mapped["Repository"] = relationship(back_populates="issues")
+```
+
+`back_populates` 建立"双向关系"：`repo.issues` 拿到这个仓库的所有 Issue，`issue.repo` 拿所属仓库。字符串 `"Issue"` / `"Repository"` 是"延迟引用"（类还没定义完也能写）。
+
+### K24. upsert（有更新、无插入）：GitHub 同步的核心模式
+
+GitHub 上的 Issue 会变（标题改、状态改、评论涨）。同步不能每次都"删了重建"（丢数据），也不能每次都"重复插入"（全是重复）。正确做法是 upsert：
+
+```python
+# ① 先按"同一把钥匙"查本地有没有：repo_id + github_issue_id
+issue = db.query(Issue).filter(
+    Issue.repo_id == repo.id,
+    Issue.github_issue_id == item.get("id"),   # GitHub 方的身份证
+).one_or_none()  # 找到 1 条返回, 0 条返回 None, 多条抛异常
+
+if issue is None:        # ② 没有 → Insert（新建）
+    issue = Issue(...);  db.add(issue)
+else:                    # ③ 有 → Update（更新字段）
+    issue.title = item.get("title")
+    issue.state = item.get("state")
+```
+
+**识别"同一条"的钥匙**：不要用本地 UUID `id`（每次生成不同），要用**远端稳定 id** `github_issue_id`（GitHub 世界的身份证，跨次同步不变）。
+
+**验证 upsert 写对没**：同步两次，第二次条数不应变——"有的更新、没的插入"，绝不重复。我们的实测：两次同步都是 12 条 ✅。
+
+### K25. `async def` vs `def`：为什么数据库接口用 `def`
+
+FastAPI 接口用 `def` 还是 `async def`，取决于**函数里的操作是同步还是异步**：
+
+| 函数里的操作 | 该用 | 原因 |
+|---|---|---|
+| 调 `db.query` / `db.get`（同步数据库） | `def` | SQLAlchemy Session 是同步的，没有 `await` |
+| 调 `httpx` async 客户端 | `async def` | 需要 `await client.get(...)` 等网络 |
+| 两者混在一起 | `async def` | 有 `await` 就必须 async；同步部分直接调用即可 |
+
+**判断法则**：有 `await` 就必须 `async def`；全是同步操作就 `def`。
+
+- `def` 接口：FastAPI 放进**线程池**并发执行，不阻塞事件循环。
+- `async def` 接口：直接在事件循环上跑，适合 IO-bound 的真正异步代码。
+
+**`sync_repos` 为什么是 async**：它内部 `await list_issues`（httpx 网络调用）→ 必须 async。路由接口调它 → 也得 async → `await sync_repos(db, repo)`。
+
+> 小坑：我们早期把接口误写成 `async def` 却对同步的 `db.get` 用 `await`，运行时报 `TypeError: object Repository can't be used in 'await' expression`——因为 `db.get` 返回的是对象不是协程。
+
+### K26. `asyncio.run()` 与事件循环：别在"跑步机上再造跑步机"
+
+`asyncio.run()` 是**入口函数**，职责：创建新事件循环 → 跑协程到结束 → 关闭循环。它**只能从最外层调用**（通常 `if __name__ == "__main__": asyncio.run(main())`）。
+
+**致命错误**：在 FastAPI 的 `async def` 接口内部调 `asyncio.run(...)`——因为 FastAPI/uvicorn **启动时就已经建好了一个事件循环**，你的 `async def` 函数正在那个循环上跑，再调 `asyncio.run` 就是在"运行中的事件循环里再开跑步机"，直接报：
+
+```
+RuntimeError: asyncio.run() cannot be called from a running event loop
+```
+
+**正确姿势**：既然已经在事件循环里了，**直接 `await` 协程**就够了，不要再造跑步机：
+
+```python
+await sync_repos(db, repo)   # ✅ 已经在事件循环里
+# asyncio.run(sync_repos(db, repo))  # ❌ 再造事件循环, 崩
+```
+
+**口诀**：`asyncio.run` 只在程序最外层用一次；在异步函数内部想等一个协程，就用 `await`——它才是"在已有跑步机上等结果"的方式。

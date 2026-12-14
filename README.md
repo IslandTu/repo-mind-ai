@@ -9,7 +9,7 @@
 | P0 地基 | FastAPI 后端骨架：backend 结构 + uv 环境 + /docs /redoc 离线文档 | ✅ 完成 |
 | P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | ✅ 完成 |
 | P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
-| P3 GitHub | httpx 拉取公开仓库 Issue（GitHubClient + list_issues） | 🚧 进行中（P3-1 已通） |
+| P3 GitHub | httpx 拉取公开仓库 Issue：GitHubClient + Issue 模型 + upsert 同步 + 查询/同步接口 | ✅ 完成 |
 
 ## 技术栈
 
@@ -33,16 +33,19 @@ repo-mind-ai/
         │   └── config.py   # Settings：database_url 等（读 .env）
         ├── db/             # 数据层
         │   ├── session.py  # 三件套：engine + SessionLocal + get_db
-        │   └── models.py   # ORM 模型（Repository 等）
+        │   └── models.py   # ORM 模型（Repository + Issue，含外键关系）
         ├── schemas/        # Pydantic：接口收发数据的"形状"
-        │   └── repos.py    # RepoCreate（请求）/ RepoResponse（响应）
+        │   ├── repos.py    # RepoCreate / RepoResponse
+        │   └── issues.py   # IssueResponse
         ├── api/            # API 层
         │   └── routes/     # APIRouter 路由模块
-        │       └── repos.py    # /api/repos 增删查接口
+        │       ├── repos.py    # /api/repos 增删查 + /sync 同步接口
+        │       └── issues.py   # /api/issues 查询接口
         ├── services/       # 业务服务层
-        │   └── github/     # GitHub 集成
-        │       ├── client.py   # GitHubClient：发 HTTP（P3）
-        │       └── issues.py   # list_issues：拉取真实 Issue（P3）
+        │   ├── github/     # GitHub 集成
+        │   │   ├── client.py   # GitHubClient：发 HTTP（P3）
+        │   │   └── issues.py   # list_issues：拉取真实 Issue（P3）
+        │   └── repos_sync.py   # sync_repos：upsert 入库（P3-2）
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
             └── redoc/      # ReDoc 资源（redoc.standalone.js）
@@ -257,3 +260,46 @@ uv add httpx    # 类似 requests，但支持 async/await（FastAPI 项目必选
 - 混入的 PR 条数 = `0`
 
 **知识点**：httpx vs requests、GitHub REST API、GitHubClient 三层设计——见 KNOWLEDGE.md K20-K22。
+
+### P3 · Day 2：把 Issue 存进数据库（外键 + upsert 同步 + 查询接口）
+
+**背景**：P3-1 建好了取数层（GitHubClient + list_issues），但这只是把数据从 GitHub "拿到 Python 手里"，还不算"落到库里"。这一步补上"入库 + 查询"两边，让数据真正可用。
+
+**做了什么**：
+
+1. **`models.py` 加 `Issue` 模型**：第一个外键关系——
+   - `repo_id`：`ForeignKey("repositories.id")` + `index=True`（指向所属仓库）
+   - `github_issue_id`：主键（`BigInteger`），GitHub 方的"身份证"
+   - `title` / `state` / `created_at` / `author`
+   - Repository 里加 `issues`（relationship, back_populates），Issue 加 `repo`——双向关系
+2. **`services/repos_sync.py` 加 `sync_repos()`**：核心是 **upsert**（有更新、无插入）——
+   - `db.query(Issue).filter(repo_id + github_issue_id).one_or_none()`
+   - 查不到 → 新建 `db.add`；查到 → 更新字段
+   - 字段映射：GitHub 的 `item["created_at"]` 是字符串 `"…Z"`，用 `datetime.fromisoformat(...replace("Z","+00:00"))` 转成 datetime
+3. **`schemas/issues.py` + `api/routes/issues.py`**：查 Issue 的接口
+   - `GET /api/issues?repo_id=...`：列出某仓库全部 Issue
+   - `GET /api/issues/{issue_id}`：按 github_issue_id 查单条，404/422
+4. **`repos.py` 加 `POST /{repo_id}/sync`**：HTTP 同步入口，调 `await sync_repos(db, repo)`
+5. **`main.py` 用 lifespan 自动建表**：`@asynccontextmanager` + `FastAPI(lifespan=lifespan)` 在启动时 `Base.metadata.create_all()`——不再手动建表。
+
+**踩过的坑（本轮收获很大）**：
+
+- **① 外键类型不匹配**：`Uuid` 列收到 Python `str` → `AttributeError: 'str' object has no attribute 'hex'`。修复：路由参数 `repo_id: UUID`，FastAPI 自动校验+转换。
+- **② `PydanticSchemaGenerationError: BigInteger`**：schema 和路由参数里的类型**必须用 Python 类型**（`BigInteger → int`），不能用 SQLAlchemy 类型。models 层才保留 `BigInteger`。
+- **③ `db.get` 是按主键查，不是按任意字段**：`db.get(Issue, repo_id)` 会翻译成 `WHERE github_issue_id = repo_id`——拿 UUID 匹配整数列，类型崩。列出某仓库的 Issue 该用 `db.query(Issue).filter(Issue.repo_id == repo_id).all()`。
+- **④ `await db.get(...)` 报 TypeError**：`db.get` 是同步方法返回对象，不是协程，`await` 一个普通对象直接报错。数据库是同步的 → 接口用 `def`；有 `await` 的才用 `async def`。
+- **⑤ `asyncio.run()` 不能嵌套**：在 FastAPI 的 async 接口里调 `asyncio.run()` → `RuntimeError: asyncio.run() cannot be called from a running event loop`。已经在一个事件循环里了，直接 `await sync_repos(db, repo)` 即可，不要再"再造跑步机"。
+- **⑥ `create_all` 只建缺失表，不升级已有表**：模型结构变了（github_issue_id 从 String 改 BigInteger），旧库的表还是旧结构（`create_all` 跳过已存在表）。开发期直接删库重来（`rm repo_mind.db` 后重启自动重建）；生产期用迁移工具（Alembic）。
+
+**验证**（`/docs` + curl 完整链路，一次性跑通）：
+
+```
+POST /api/repos {"name":"Hello-World","owner":"octocat"}  → 200, 拿到 repo id
+POST /api/repos/{id}/sync                                 → 200 "同步完成"
+GET  /api/issues?repo_id={id}                             → 200, 12 条真实 Issue
+POST 再 sync 一次（幂等验证）                               → 条数仍 12, 不重复插入 ✅
+GET  /api/issues/99999999                                 → 404
+GET  /api/issues/abc                                      → 422（非法数字）
+```
+
+**知识点**：外键 relationship、upsert、async def vs def、asyncio.run 事件循环、create_all 幂等、lifespan——见 KNOWLEDGE.md K23-K26。

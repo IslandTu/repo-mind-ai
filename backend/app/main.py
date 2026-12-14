@@ -9,12 +9,23 @@
 """
 
 from pathlib import Path
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.staticfiles import StaticFiles
+from app.db.session import Base, engine
+import app.db.models
 
-from app.api.routes import repos
+
+from app.api.routes import repos, issues
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
 
 # 静态资源目录：相对本文件（app/main.py）定位，
 # 无论从哪个目录启动 uvicorn 都能找到，不依赖"当前工作目录"（见 K6）
@@ -23,12 +34,13 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # docs_url=None / redoc_url=None：关闭 FastAPI 自带的两个文档页。
 # 它们默认都从外网 CDN（cdn.jsdelivr.net）拉前端资源，国内被墙会坏；
 # 所以我们自己写 /docs、/redoc 两条路由，全部用本地资源（见 K6 笔记）
-app = FastAPI(docs_url=None, redoc_url=None)
+app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
 
 # 挂载"文件服务器"：网址 /static/xxx -> 磁盘上的 app/static/xxx。
 # 静态文件（js / css / 图片）不需要后端计算，原样发给浏览器即可
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(repos.router, prefix="/api/repos", tags=["repos"])
+app.include_router(issues.router, prefix="/api/issues", tags=["issues"])
 
 
 @app.get("/docs", include_in_schema=False)
