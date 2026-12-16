@@ -6,11 +6,16 @@
 - 这解决了"key 不能写死在代码里"的痛点：.env 已被 .gitignore 忽略，密钥安全。
 - 以后新增配置项（GitHub Token、LLM API Key）只需在 Settings 里加一个字段，其余自动生效。
 """
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     """应用全局配置：从环境变量 + .env 文件读取."""
+
+    llm_api_key: str | None = None
+    llm_base_url: str = "https://ark.cn-beijing.volces.com/api/coding/v3"
+    llm_model: str = "deepseek-v4.1-flash-1214"
 
     database_url: str = "sqlite:///./repo_mind.db"
     # └─ 默认值兜底：SQLite 就一个文件，路径相对于【启动时的工作目录】。
@@ -18,7 +23,10 @@ class Settings(BaseSettings):
     #    （这就是 ORM 的好处，见 K10）。
 
     model_config = SettingsConfigDict(
-        env_file=".env",  # 允许在 .env 里用 DATABASE_URL=... 覆盖上面的默认值
+        env_file=(
+            "../.env",
+            ".env",
+        ),  # 允许在 .env 里用 DATABASE_URL=... 覆盖上面的默认值
     )
 
 

@@ -496,3 +496,83 @@ await sync_repos(db, repo)   # ✅ 已经在事件循环里
 ```
 
 **口诀**：`asyncio.run` 只在程序最外层用一次；在异步函数内部想等一个协程，就用 `await`——它才是"在已有跑步机上等结果"的方式。
+
+---
+
+## P4 LLM 与单 Agent
+
+### K27. LLM 的统一接口：OpenAI 兼容的 /chat/completions
+
+几乎所有大模型厂商都实现了同一套 HTTP 协议，叫 **Chat Completions**：
+
+```
+POST {base_url}/chat/completions
+Body: {
+  "model": "模型名",
+  "messages": [
+    {"role": "system", "content": "定义身份与规则"},
+    {"role": "user",   "content": "给模型的数据/问题"},
+  ],
+}
+响应: { "choices": [ { "message": { "content": "模型回复文本" } } ] }
+```
+
+**这招的价值**：只要实现 OpenAI 兼容协议，换厂商只改三个值——`base_url` / `api_key` / `model`（DeepSeek、OpenAI、智谱、Kimi、Ollama 都长同一个"插头"）。所以 LLM 配置一定是三个独立字段，而不是写死一个厂商。
+
+**messages 里三个角色**：
+- `system`：定义模型身份和规则（"你是 Issue 分析 Agent，只输出 JSON"）。
+- `user`：放真实数据/问题。
+- `assistant`：多轮对话里历史回复（Agent 单次分析用不到）。
+
+### K28. 结构化输出：让 LLM 返回"程序能判定的数据"
+
+模型默认输出自然语言，答案藏在散文里没法直接 else 判断。要数据，两招并用：
+
+1. 请求体加 `"response_format": {"type": "json_object"}`——要求模型只输出合法 JSON。
+2. **system prompt 里强调约束**：只返回符合某结构的 JSON、不要 Markdown、不要代码块包裹、不要多余解释。
+
+数据怎么送给它：把字典 `json.dumps(payload, ensure_ascii=False)` 成字符串塞进 user（`ensure_ascii=False` 保住中文）。
+
+拿到响应后 `json.dumps` 出的字符串 `json.loads()` 回 dict → 再用 Pydantic 校验（Day 2 的 `IssueAnalysisOutput`）。这条链路就是"**结构化输出**"：模型的自由文本 → 程序可判定的数据结构。
+
+### K29. 密钥安全三层：settings 读配置（复习 P1/P3）
+
+- 密钥绝不写死在代码里。pydantic-settings 按 **环境变量 > .env > 代码默认值** 三层取。
+- `.env` 已在仓库 `.gitignore` 忽略（`.env`、`.env.*`），放心把 key 放进去。
+- **无 key 也要能跑**：LLM 客户端在没配 key 时优雅降级（`chat_json` 返回 `{}`、`chat_text` 返回 `""`），代码逻辑不炸，方便没 key 的机器开发和测试。
+
+### K30. "一次 LLM 调用"就是一次 HTTP 往返（复用 P3）
+
+LLM 客户端和 GitHubClient 本质一模一样：
+
+```python
+async with httpx.AsyncClient(timeout=60) as client:
+    response = await client.post(url, headers={"Authorization": f"Bearer {key}"}, json=payload)
+    response.raise_for_status()
+    return json.loads(response.json()["choices"][0]["message"]["content"])
+```
+
+区别只在于：请求体固定为 `/chat/completions` 协议（model/messages），响应落在 `choices[0].message.content` 里。核心思维没变——**async 环境不能阻塞事件循环（K20），网络与业务解耦（K22）**。
+
+### K31. base_url 是"固定路径之前的前缀"——各厂商怎么写
+
+客户端固定拼 `{base_url}/chat/completions`，所以 `base_url` 必须包含平台文档里的完整前缀（常带版本段）：
+
+| 厂商 | base_url |
+|---|---|
+| OpenAI | `https://api.openai.com/v1` |
+| DeepSeek | `https://api.deepseek.com`（也接受 `/v1`） |
+| 火山方舟通用 | `https://ark.cn-beijing.volces.com/api/v3` |
+| 火山方舟 coding 套餐 | `https://ark.cn-beijing.volces.com/api/coding/v3` |
+
+少写 `/v3` 会得到 **404 + 空响应体**（路由不存在）。另外协议字段是 **`messages`**（复数），写成 `message` 会 400。
+
+### K32. 配置排障与"兜底静默"的坑
+
+这次实测踩到的三个配置细节：
+
+1. **`env_file=".env"` 相对启动目录**：从 `backend/` 启动时根目录 `.env` 读不到。解决：`env_file=("../.env", ".env")`（pydantic-settings 支持多路径，后者覆盖前者）。
+2. **shell 环境变量优先级最高**：系统里旧的 `LLM_BASE_URL` 会盖掉 `.env` 的新值（三层优先级：环境变量 > .env > 代码默认值）。排障时可用 `env -u LLM_BASE_URL uv run ...` 临时去掉某个变量验证；或更新系统环境变量。
+3. **宽泛 try/except 会吞掉报错**：`chat_json` 兜底 `return {}` 让 400/404/拼写错都伪装成"没 key 降级"，排查时应临时打印 `response.status_code` / `response.text`，定位后再恢复兜底。
+
+另复习：`httpx` 不是 OpenAI SDK——传请求体用 `json=`（不是 `body=`），响应要从 `response.json()["choices"][0]["message"]["content"]` 取，不是对象属性。类型注解 `dict[str, Any]` 用逗号，写成冒号 `dict[str:Any]` 是切片且不报错。

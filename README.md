@@ -10,6 +10,7 @@
 | P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | ✅ 完成 |
 | P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
 | P3 GitHub | httpx 拉取公开仓库 Issue：GitHubClient + Issue 模型 + upsert 同步 + 查询/同步接口 | ✅ 完成 |
+| P4 LLM + 单 Agent | 接上大模型：LLM 客户端 + Issue 分析 Agent，读懂一个 Issue 并输出结构化建议 | 🔄 进行中 |
 
 ## 技术栈
 
@@ -45,6 +46,8 @@ repo-mind-ai/
         │   ├── github/     # GitHub 集成
         │   │   ├── client.py   # GitHubClient：发 HTTP（P3）
         │   │   └── issues.py   # list_issues：拉取真实 Issue（P3）
+        │   ├── llm/        # 大模型集成
+        │   │   └── client.py   # LLMClient：OpenAI 兼容 chat 协议（P4）
         │   └── repos_sync.py   # sync_repos：upsert 入库（P3-2）
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
@@ -303,3 +306,39 @@ GET  /api/issues/abc                                      → 422（非法数字
 ```
 
 **知识点**：外键 relationship、upsert、async def vs def、asyncio.run 事件循环、create_all 幂等、lifespan——见 KNOWLEDGE.md K23-K26。
+
+### P4 · Day 1：LLM 客户端——用 OpenAI 兼容协议接上大模型
+
+**背景**：数据在库里躺着不会自己说话。P4 要接大模型做 Issue 分析 Agent；第一步先打通"发 prompt → 取回 JSON"的管道。
+
+**装了/配了什么**：
+- **没装新依赖**：httpx 在 P3 已装，LLM 调用复用它。
+- `app/core/config.py` 新增三个配置：`llm_api_key`（默认 None）、`llm_base_url`、`llm_model`；`env_file=("../.env", ".env")` 让根目录和 backend 下的 `.env` 都能读到。
+- 根目录 `.env`（已被 gitignore）：`LLM_API_KEY`、`LLM_BASE_URL=https://ark.cn-beijing.volces.com/api/coding/v3`、`LLM_MODEL=deepseek-v4.1-flash-1214`。
+
+**做了什么**：
+
+1. **`app/services/llm/client.py`** 的 `LLMClient`（复用 GitHubClient 分层思路）：
+   - `__init__(api_key=None, base_url=None, model=None)`：不传就回落到 `settings`，`base_url.rstrip("/")` 防拼出双斜杠
+   - `async def chat_json(system_prompt, user_payload) -> dict`：POST `{base_url}/chat/completions`，请求体含 `model` + `messages`（system/user，user 内容 `json.dumps(..., ensure_ascii=False)`）+ `response_format: {"type": "json_object"}`；从 `choices[0].message.content` 取字符串再 `json.loads`
+   - `async def chat_text(system_prompt, user_message) -> str`：同上但不带 `response_format`，直接返回 content 字符串
+   - 无 key 降级：`chat_json` 返回 `{}`、`chat_text` 返回 `""`；请求异常也兜底返回空
+
+**踩过的坑**：
+
+- **① `.env` 没被读到**：`env_file=".env"` 相对**启动时的工作目录**找，从 `backend/` 启动时根目录 `.env` 找不到（实测 `LLM_MODEL` 为 `None`）。修复：`env_file=("../.env", ".env")`。
+- **② `"message"` 写成单数**：协议字段是复数 `messages`；写错服务端返 400，但外层 `try/except` 兜底返回 `{}`，症状像"没 key 降级"，容易误判。调试时可临时打印 `response.status_code` / `response.text`。
+- **③ `base_url` 少了 `/v3`**：客户端固定拼 `{base_url}/chat/completions`，火山方舟 coding 套餐前缀是 `.../api/coding/v3`，少了 `/v3` 服务器返 404 空响应体。不同厂商前缀不同（OpenAI `/v1`、DeepSeek 无版本、方舟通用 `/api/v3`）。
+- **④ shell 环境变量优先级高于 `.env`**：系统里导出了旧的 `LLM_BASE_URL`（不带 `/v3`），盖掉了 `.env` 的新值 → 排障时用 `env -u LLM_BASE_URL uv run ...` 或更新系统环境变量。
+- **⑤ httpx 不是 SDK**：`client.post(..., json=payload)` 不是 `body=`；响应是 `Response.json()` 返回的 dict，要 `response.json()["choices"][0]["message"]["content"]`，不是 SDK 对象属性 `response.choices[0].message.content`。
+- **⑥ `dict[str:Any]` 是切片不是泛型**：冒号写成 `:` 不报错但类型变成 `dict[slice(...)]`，应写逗号 `dict[str, Any]`。
+
+**验证**（脚本实测）：
+
+```
+chat_json  -> {'category': 'bug'}    # 返回 dict
+chat_text  -> '1+1等于2。'
+无 key：chat_json -> {}，chat_text -> ''，不抛异常
+```
+
+**知识点**：Chat Completions 协议、结构化输出、密钥安全与无 key 降级——见 KNOWLEDGE.md K27-K32。
