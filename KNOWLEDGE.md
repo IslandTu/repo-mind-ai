@@ -576,3 +576,52 @@ async with httpx.AsyncClient(timeout=60) as client:
 3. **宽泛 try/except 会吞掉报错**：`chat_json` 兜底 `return {}` 让 400/404/拼写错都伪装成"没 key 降级"，排查时应临时打印 `response.status_code` / `response.text`，定位后再恢复兜底。
 
 另复习：`httpx` 不是 OpenAI SDK——传请求体用 `json=`（不是 `body=`），响应要从 `response.json()["choices"][0]["message"]["content"]` 取，不是对象属性。类型注解 `dict[str, Any]` 用逗号，写成冒号 `dict[str:Any]` 是切片且不报错。
+
+### K33. Agent 是什么？= 围绕一次 LLM 调用的"完整岗位封装"
+
+裸调 LLM 只是"会说话的翻译官"；Agent 多了四样东西：
+
+| 组成 | 作用 | 本项目落点 |
+|---|---|---|
+| 身份/规则 | system prompt 定义角色、约束、输出格式 | `services/llm/prompts.py` |
+| 统一入口 | 只暴露 `run(input_data, context) -> dict` | `BaseAgent` / `IssueAgent.run` |
+| 结构化校验 | LLM 返回 dict 用 Pydantic 校验（Literal 枚举、范围） | `IssueAnalysisOutput.model_validate` |
+| 降级兜底 | LLM 没 key/超时/输出乱 → 规则引擎给合法结果 | `_fallback_analysis` |
+
+为什么收成一个类：P7 多 Agent 时 PR/CI/周报 Agent 都长同一张脸（继承 `BaseAgent`），调度器可统一调用。
+
+### K34. 抽象基类 ABC + @abstractmethod
+
+```python
+class BaseAgent(ABC):
+    name: str
+    description: str
+    available_tools: list[str]
+
+    @abstractmethod
+    async def run(self, input_data: dict, context: dict) -> dict: ...
+```
+
+- `@abstractmethod` 强制子类实现 `run`；忘了写，`IssueAgent()` 实例化时直接 `TypeError: Can't instantiate abstract class`——错误提前到"一出生"。
+- 子类记得给类属性赋值（`name` / `description` / `available_tools`），否则 `handle_error` 里 `self.name` 会 AttributeError。
+
+### K35. 双保险：Prompt 描述 schema + Pydantic 校验
+
+**关键认知：LLM 看不到你的 Pydantic 类**。prompt 里只写"返回符合 IssueAnalysisOutput 的结构"没用——模型只认 prompt 里写出来的字。实测模型漏了 `summary/suggested_owner/owner_reason`，还把 `drafts.task_breakdown` 给了数组类型 → `ValidationError` → 被兜底吞掉（症状像"没 key"）。
+
+正确做法：
+1. prompt 里明确写出**完整字段名、类型、枚举、是否必填**（给一个 JSON 示例骨架）；
+2. Pydantic 用 `Literal` / `Field(ge=0, le=1)` 在出口拦住仍然填错/缺失的输出；
+3. 校验失败 → 回落 fallback，接口不崩。
+
+排查"LLM 是否真生效"：别只看 `confidence`（模型也可能给 0.4）；看 `summary` 是否落兜底模板（"规则兜底分析结果"）、`conclusion_reason` 是否长文。
+
+### K36. 降级兜底 + 几个 Python 小坑
+
+**兜底策略**：`run` 先算规则版 fallback，再尝试 LLM；`if not llm_output` 或 `model_validate` 抛异常 → 返回 fallback。规则版基于标题关键词分类、按 state 判结论、模板 checklist、confidence 固定低分。**"LLM 是增强，不是命脉"**——AI 功能要优雅降级，不把外部服务当单点依赖。
+
+小坑：
+
+1. **f-string 里的 `{}`**：`f"""... {"summary": ...} ..."""` 会把花括号当替换字段 → `ValueError: Invalid format specifier`。含 JSON 示例的 prompt 别用 f-string，用 `AI_META_RULES_PROMPT + """..."""` 拼接（或 `{{ }}` 转义）。
+2. **`any()` 要可迭代**：`any(x in {...})` 里 `in` 已是 bool，`any(bool)` → `TypeError: 'bool' object is not iterable`；直接写 `x in {...}`。
+3. **`dict.get` 字段名对齐**：input_data 用 `github_issue_id`，代码里却取 `number` → 拼出 "Issue #None"。

@@ -13,7 +13,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """应用全局配置：从环境变量 + .env 文件读取."""
 
-    llm_api_key: str | None = None
+    # --- LLM 配置（P4）：对应 .env 里的 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL ---
+    # 三层取值优先级：环境变量 > .env > 这里的默认值（K29）。
+    # 注意：base_url 要包含完整前缀（含版本段），客户端会固定拼 /chat/completions（K31）。
+    llm_api_key: str | None = None  # API Key；None 表示没配，LLMClient 会走无 key 降级
     llm_base_url: str = "https://ark.cn-beijing.volces.com/api/coding/v3"
     llm_model: str = "deepseek-v4.1-flash-1214"
 
@@ -23,10 +26,12 @@ class Settings(BaseSettings):
     #    （这就是 ORM 的好处，见 K10）。
 
     model_config = SettingsConfigDict(
+        # env_file 相对【启动时的工作目录】找（不是相对本文件，K32）：
+        # 从 backend/ 启动时读 ../.env（仓库根目录）；也兼容放在 backend/.env，后者优先级更高
         env_file=(
             "../.env",
             ".env",
-        ),  # 允许在 .env 里用 DATABASE_URL=... 覆盖上面的默认值
+        ),
     )
 
 

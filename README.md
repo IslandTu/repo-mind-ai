@@ -10,7 +10,7 @@
 | P1 数据层 | SQLAlchemy + SQLite：会话三件套 + Repository 模型 + 配置中心 | ✅ 完成 |
 | P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
 | P3 GitHub | httpx 拉取公开仓库 Issue：GitHubClient + Issue 模型 + upsert 同步 + 查询/同步接口 | ✅ 完成 |
-| P4 LLM + 单 Agent | 接上大模型：LLM 客户端 + Issue 分析 Agent，读懂一个 Issue 并输出结构化建议 | 🔄 进行中 |
+| P4 LLM + 单 Agent | 接上大模型：LLM 客户端 + Issue 分析 Agent，读懂一个 Issue 并输出结构化建议 | ✅ 完成 |
 
 ## 技术栈
 
@@ -37,7 +37,8 @@ repo-mind-ai/
         │   └── models.py   # ORM 模型（Repository + Issue，含外键关系）
         ├── schemas/        # Pydantic：接口收发数据的"形状"
         │   ├── repos.py    # RepoCreate / RepoResponse
-        │   └── issues.py   # IssueResponse
+        │   ├── issues.py   # IssueResponse
+        │   └── analysis.py # IssueAnalysisOutput / IssueDrafts（Agent 结构化输出，P4）
         ├── api/            # API 层
         │   └── routes/     # APIRouter 路由模块
         │       ├── repos.py    # /api/repos 增删查 + /sync 同步接口
@@ -47,7 +48,11 @@ repo-mind-ai/
         │   │   ├── client.py   # GitHubClient：发 HTTP（P3）
         │   │   └── issues.py   # list_issues：拉取真实 Issue（P3）
         │   ├── llm/        # 大模型集成
-        │   │   └── client.py   # LLMClient：OpenAI 兼容 chat 协议（P4）
+        │   │   ├── client.py   # LLMClient：OpenAI 兼容 chat 协议（P4）
+        │   │   └── prompts.py  # 系统提示词：元规则 + Issue 分析 prompt（P4）
+        │   ├── agents/     # Agent 层
+        │   │   ├── base.py         # BaseAgent：Agent 抽象基类（P4）
+        │   │   └── issue_agent.py  # IssueAgent：Issue 分析 + 规则兜底（P4）
         │   └── repos_sync.py   # sync_repos：upsert 入库（P3-2）
         └── static/         # 离线文档页的静态资源
             ├── swagger-ui/ # Swagger UI 资源（bundle.js + css）
@@ -342,3 +347,41 @@ chat_text  -> '1+1等于2。'
 ```
 
 **知识点**：Chat Completions 协议、结构化输出、密钥安全与无 key 降级——见 KNOWLEDGE.md K27-K32。
+
+### P4 · Day 2：Issue 分析 Agent——把一次 LLM 调用封装成"有规矩的岗位"
+
+**背景**：Day 1 只打通了 LLM 管道。Day 2 把它封装成 Agent：定身份、给 schema、校验输出、坏了有规则兜底，并开放接口调用。
+
+**装了/配了什么**：没装新依赖。
+
+**做了什么**：
+
+1. **`app/schemas/analysis.py`**：`IssueAnalysisOutput`（summary / conclusion / conclusion_reason / category / priority / complexity / suggested_owner / owner_reason / checklist / drafts / confidence，枚举用 `Literal`、置信度 `Field(ge=0, le=1)`）+ `IssueDrafts`。
+2. **`app/services/llm/prompts.py`**：`AI_META_RULES_PROMPT`（共用元规则：先结论后 WHY、缺前提降 confidence、不编造、外部写入等人工确认）+ `ISSUE_ANALYSIS_PROMPT`（身份 + 枚举约束 + **完整 JSON 字段结构**）。
+3. **`app/services/agents/base.py`**：`BaseAgent(ABC)`，抽象 `async def run(input_data, context) -> dict`，通用 `handle_error`。子类不实现 `run` 实例化即报 `TypeError`。
+4. **`app/services/agents/issue_agent.py`**：`IssueAgent(BaseAgent)`——`run` 先算规则兜底，再调 `llm.chat_json`，非空则 `IssueAnalysisOutput.model_validate(...).model_dump()`，空或校验失败/异常 → 返回 fallback；规则版 `_fallback_analysis`（关键词分类/优先级/复杂度、按 state 判结论、模板 checklist、低 confidence 0.4）。
+5. **`app/api/routes/issues.py`**：新增 `POST /api/issues/{issue_id}/analyze`（`async def` + 404 判断），把 Issue 字段与 `owner/name` 组装成 input/context 交给 Agent。
+
+**踩过的坑**：
+
+- **① LLM 看不到你的 Pydantic 类**：prompt 只写"返回符合 IssueAnalysisOutput 的结构"，模型没这知识——实测漏了 `summary/suggested_owner/owner_reason`，`drafts.task_breakdown` 还给了数组 → `ValidationError` 被 `except` 吞掉，静默走 fallback。修复：prompt 里写明**所有字段名 + 类型 + 枚举**（附 JSON 样例）。
+- **② f-string 里 JSON 花括号**：`f"""... { "summary": ...} ..."""` 中 `{}` 会被当替换字段 → `ValueError: Invalid format specifier`。改为字符串拼接（不用 f-string），或双花括号 `{{ }}` 转义。
+- **③ `any()` 参数是 bool**：`any(text.strip() in {...})` → `TypeError: 'bool' object is not iterable`，`in` 已是 bool 直接判断即可。
+- **④ 路由 404 漏判**：`db.get(Issue, issue_id)` 找不到时 `issue` 为 None，后续 `issue.repo_id` 会 500 → 先判 None 抛 404。
+- **⑤ 字段名不一致**：`_build_drafts` 取 `input_data.get("number")`，但我们的 Issue 没有 number，只有 `github_issue_id` → 输出 "Issue #None"。统一用 `github_issue_id`。
+- **⑥ 诊断 LLM 是否真的生效**：不能只看 `confidence`（LLM 自己也可能给 0.4）；看 `summary` 是不是"规则兜底分析结果"格式 / `conclusion_reason` 是否长文。
+
+**验证**（TestClient + 真实网络）：
+
+```
+POST /api/repos {"owner":"octocat","name":"Hello-World"} → 200
+POST /api/repos/{id}/sync → 200，同步到 21 条 Issue
+POST /api/issues/{id}/analyze → 200
+  返回 11 个字段齐全：conclusion=关闭 category=Test priority=P3 complexity=S confidence=0.72
+  summary 为 LLM 生成的自然语言（非兜底模板）
+无 key 模拟（api_key=None）→ 返回规则兜底 dict，字段齐全、confidence=0.4，不抛异常
+POST /api/issues/99999999/analyze → 404
+POST /api/issues/abc/analyze → 422
+```
+
+**知识点**：Agent 四要素、ABC/@abstractmethod、prompt 与 schema 双保险、降级兜底、f-string 花括号——见 KNOWLEDGE.md K33-K36。
