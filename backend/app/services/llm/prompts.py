@@ -5,7 +5,7 @@
 为什么单独放一个文件：以后会有 PR 审查 Agent、CI 排障 Agent 等多个 Agent，
 把共用规则（AI_META_RULES_PROMPT）和各自的专属 prompt 集中在一处便于维护和对比。
 
-重要：prompt 里描述的 JSON 结构必须和 app/schemas/analysis.py 里的
+重要：prompt 里描述的 JSON 结构必须和 app/schemas/analyses.py 里的
 IssueAnalysisOutput 字段/枚举一一对齐——LLM 看不到 Pydantic 类，只能靠 prompt 知道要填什么（K35）。
 """
 

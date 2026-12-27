@@ -16,7 +16,7 @@ Issue 分析 Agent：读懂一个 GitHub Issue，输出结构化建议（P4）�
 
 from typing import Any
 
-from app.schemas.analysis import IssueDrafts, IssueAnalysisOutput
+from app.schemas.analyses import IssueDrafts, IssueAnalysisOutput
 from app.services.agents.base import BaseAgent
 from app.services.llm.client import LLMClient
 from app.services.llm.prompts import ISSUE_ANALYSIS_PROMPT

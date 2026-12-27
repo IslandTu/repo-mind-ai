@@ -18,7 +18,7 @@ from app.db.session import Base, engine
 import app.db.models
 
 
-from app.api.routes import repos, issues
+from app.api.routes import repos, issues, analyses
 
 
 @asynccontextmanager
@@ -41,6 +41,7 @@ app = FastAPI(docs_url=None, redoc_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 app.include_router(repos.router, prefix="/api/repos", tags=["repos"])
 app.include_router(issues.router, prefix="/api/issues", tags=["issues"])
+app.include_router(analyses.router, prefix="/api/analyses", tags=["analyses"])
 
 
 @app.get("/docs", include_in_schema=False)

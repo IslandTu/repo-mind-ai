@@ -11,6 +11,7 @@
 | P2 API 层 | Pydantic schema + APIRouter + Repository CRUD 接口 | ✅ 完成 |
 | P3 GitHub | httpx 拉取公开仓库 Issue：GitHubClient + Issue 模型 + upsert 同步 + 查询/同步接口 | ✅ 完成 |
 | P4 LLM + 单 Agent | 接上大模型：LLM 客户端 + Issue 分析 Agent，读懂一个 Issue 并输出结构化建议 | ✅ 完成 |
+| P5 结构化分析 | 分析结果落库（AnalysisResult 快照表）+ 分析历史/详情查询接口 | ✅ 完成 |
 
 ## 技术栈
 
@@ -34,15 +35,16 @@ repo-mind-ai/
         │   └── config.py   # Settings：database_url 等（读 .env）
         ├── db/             # 数据层
         │   ├── session.py  # 三件套：engine + SessionLocal + get_db
-        │   └── models.py   # ORM 模型（Repository + Issue，含外键关系）
+        │   └── models.py   # ORM 模型（Repository + Issue + AnalysisResult）
         ├── schemas/        # Pydantic：接口收发数据的"形状"
         │   ├── repos.py    # RepoCreate / RepoResponse
         │   ├── issues.py   # IssueResponse
-        │   └── analysis.py # IssueAnalysisOutput / IssueDrafts（Agent 结构化输出，P4）
+        │   └── analyses.py # IssueAnalysisOutput / IssueDrafts（P4）+ AnalysisResultResponse / IssueAnalysisResponse（P5）
         ├── api/            # API 层
         │   └── routes/     # APIRouter 路由模块
         │       ├── repos.py    # /api/repos 增删查 + /sync 同步接口
-        │       └── issues.py   # /api/issues 查询接口
+        │       ├── issues.py   # /api/issues 查询接口 + /analyze 分析 + /analyses 历史
+        │       └── analyses.py # /api/analyses/{id} 单条分析详情
         ├── services/       # 业务服务层
         │   ├── github/     # GitHub 集成
         │   │   ├── client.py   # GitHubClient：发 HTTP（P3）
@@ -356,7 +358,7 @@ chat_text  -> '1+1等于2。'
 
 **做了什么**：
 
-1. **`app/schemas/analysis.py`**：`IssueAnalysisOutput`（summary / conclusion / conclusion_reason / category / priority / complexity / suggested_owner / owner_reason / checklist / drafts / confidence，枚举用 `Literal`、置信度 `Field(ge=0, le=1)`）+ `IssueDrafts`。
+1. **`app/schemas/analyses.py`**：`IssueAnalysisOutput`（summary / conclusion / conclusion_reason / category / priority / complexity / suggested_owner / owner_reason / checklist / drafts / confidence，枚举用 `Literal`、置信度 `Field(ge=0, le=1)`）+ `IssueDrafts`。
 2. **`app/services/llm/prompts.py`**：`AI_META_RULES_PROMPT`（共用元规则：先结论后 WHY、缺前提降 confidence、不编造、外部写入等人工确认）+ `ISSUE_ANALYSIS_PROMPT`（身份 + 枚举约束 + **完整 JSON 字段结构**）。
 3. **`app/services/agents/base.py`**：`BaseAgent(ABC)`，抽象 `async def run(input_data, context) -> dict`，通用 `handle_error`。子类不实现 `run` 实例化即报 `TypeError`。
 4. **`app/services/agents/issue_agent.py`**：`IssueAgent(BaseAgent)`——`run` 先算规则兜底，再调 `llm.chat_json`，非空则 `IssueAnalysisOutput.model_validate(...).model_dump()`，空或校验失败/异常 → 返回 fallback；规则版 `_fallback_analysis`（关键词分类/优先级/复杂度、按 state 判结论、模板 checklist、低 confidence 0.4）。
@@ -385,3 +387,47 @@ POST /api/issues/abc/analyze → 422
 ```
 
 **知识点**：Agent 四要素、ABC/@abstractmethod、prompt 与 schema 双保险、降级兜底、f-string 花括号——见 KNOWLEDGE.md K33-K36。
+
+### P5 · Day 1：分析结果持久化 + 分析历史接口
+
+**背景**：P4 的 `/analyze` 调完 LLM 就返回，结果不落库——刷新就丢、无法追溯/对比/审计。P5 把每次分析存成一条快照，并开放历史查询。
+
+**没装新依赖**：`JSON` 列类型是 SQLAlchemy 自带；新增一张表对 `create_all` 安全（不用删库）。
+
+**做了什么**：
+
+1. **`app/db/models.py` 新增 `AnalysisResult`**（表 `analysis_results`）：
+   - `id`：UUID 主键（`default=uuid.uuid4`）
+   - `target_type` / `target_id` / `analysis_type`：多态关联字段，分别建索引（本阶段 `"issue"` / `str(github_issue_id)` / `"issue_analysis"`）
+   - `input_snapshot` / `result_json`：`JSON` 列，存当时喂给 Agent 的输入+上下文、以及分析结果 dict
+   - `model_name`：当时用的模型名（`issue_agent.llm.model`）
+   - `created_at`：`server_default=func.now()`
+2. **`app/schemas/analyses.py`**（原 `analysis.py` 改名）：保留 `IssueDrafts` / `IssueAnalysisOutput`，新增 `AnalysisResultResponse`（`from_attributes=True`）和 `IssueAnalysisResponse(analysis_id, result)`。
+3. **`app/api/routes/issues.py`**：
+   - `POST /{issue_id}/analyze`：拿到 Agent 结果后构造 `AnalysisResult` 落库（`db.add → commit → refresh`），返回 `IssueAnalysisResponse(analysis_id, result)`——响应多了 `analysis_id` 一层（破坏性变更）
+   - `GET /{issue_id}/analyses`：按 `target_type == "issue"` + `target_id == str(issue_id)` 过滤、`created_at` 倒序，返回 `list[AnalysisResultResponse]`
+4. **`app/api/routes/analyses.py`（新建）**：`GET /{analysis_id}` 按 UUID 主键查单条分析详情，不存在 404；在 `main.py` 以 `prefix="/api/analyses"` 注册 `analyses.router`。
+
+**踩过的坑**：
+
+- **① SQLAlchemy `.filter()` 里不能用 Python 的 `and`**：`A == "issue" and B == x` 会先对表达式求 `bool()` → `TypeError: Boolean value of this clause is not defined`（历史接口 500）。多条件用逗号分隔 `.filter(cond1, cond2)` 或 `and_()`。
+- **② 落库漏传字段静默变空**：`AnalysisResult(...)` 没传 `result_json` 时走 `default=dict` 存成 `{}`，`model_name` 是 `None`；历史接口再拿 `{}` 去校验 `IssueAnalysisOutput` 会 `ResponseValidationError`。构造时字段要传齐。
+- **③ `JSON` 列读出已是 dict**：对 `result_analysis.result_json` 再 `json.loads()` 会 `TypeError`；直接用即可（ORM 对象靠 `from_attributes` 返回）。
+- **④ 注册 router 写错对象**：`main.py` 写成 `include_router(issues.router, prefix="/api/analyses")`，导致 `analyses.py` 的路由没挂上，`/api/analyses/{uuid}` 落到 issues 的 `int` 路由返回 422。
+- **⑤ 返回注解和 `response_model` 不一致**：历史接口 `response_model=list[AnalysisResultResponse]`，返回类型注解却写成 `list[IssueAnalysisResponse]`——运行时以 `response_model` 为准能跑，但类型提示会误导，应保持一致。
+
+**验证**（TestClient + 真实 LLM / 无 key 兜底）：
+
+```
+POST /api/issues/{id}/analyze 两次 → 200，返回 {analysis_id, result}，两次 analysis_id 不同
+GET  /api/issues/{id}/analyses   → 200，2 条倒序（最新在前），含 id/target_type/target_id/
+                                   analysis_type/input_snapshot/result_json/model_name/created_at
+                                   result_json 是 dict，model_name=deepseek-v4.1-flash-1214
+GET  /api/analyses/{analysis_id} → 200，id 匹配
+GET  /api/analyses/not-a-uuid    → 422
+GET  /api/analyses/{不存在的uuid} → 404
+POST /api/issues/99999999/analyze → 404；GET 同 /analyses → 404；GET /api/issues/abc/analyses → 422
+无 key（去掉 LLM_API_KEY）→ 兜底结果（confidence=0.4）同样落库、历史可查
+```
+
+**知识点**：持久化快照、JSON 列、快照+model_name、append-only vs upsert、多态关联、资源化响应——见 KNOWLEDGE.md K37-K43。

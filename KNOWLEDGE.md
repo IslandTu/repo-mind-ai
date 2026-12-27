@@ -228,11 +228,21 @@ def get_db():
 ```python
 id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
 #    ^^^^^^^^^^^^^^^^   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-#   ① 类型标注(说这列是啥)      ② 列定义(设主键/默认值/约束/索引)
+#   ① 类型标注(说这列是啥，给人和工具看的)      ② 列定义(设主键/默认值/约束/索引，给数据库看的)
 ```
 
 - `Mapped[str]`：告诉 Python（和 SQLAlchemy）这列的类型。SQLAlchemy 用它推断该用 `String`、`Integer` 还是别的。给 IDE 的类型提示用。
 - `mapped_column(...)`：真正的数据库列设置——主键、可空、唯一、索引、默认值。可以只写 `Mapped[str]` 不写 `mapped_column`，SQLAlchemy 会推断默认列设置；但想设主键/约束就必须配上它。
+
+**补充细节（2026-12-24 再问时补全）：**
+
+- **可空性也能从标注推断**：`Mapped[str]` 默认 `nullable=False`，`Mapped[str | None]` 默认 `nullable=True`；显式写 `nullable=True/False` 会覆盖推断值。
+- **省略的后果**：
+  - 只写 `name: Mapped[str]` → 自动推断成普通 `String` 列（无主键/索引/默认值）。
+  - 两个都不写 → 该属性不会成为表的一列，SQLAlchemy 直接忽略。
+  - 只写 `mapped_column(...)` 不写 `Mapped[...]` → 老式风格，丢失类型安全，2.0 不推荐。
+- **`Mapped` 是 SQLAlchemy 2.0 typed declarative 的写法**，老写法 `Column(Integer, primary_key=True)` 没有类型标注，IDE 不知道 `repo.id` 的类型。运行时 `Repository.id` 访问到的是 `InstrumentedAttribute`，而类型检查器把它当 `Mapped[uuid.UUID]`，所以 `repo.id` 被推断为 `uuid.UUID`。
+- **与 `relationship` 对比**：`issues: Mapped[list["Issue"]] = relationship(...)`——左边仍是 `Mapped` 类型标注，右边是 `relationship` 而不是 `mapped_column`，因为它定义的是表之间的关系、不是列。印证了分工：`Mapped` 只说类型，右边说"这东西是什么"。
 
 **为什么要 `class Repository(Base):`？**
 
@@ -625,3 +635,107 @@ class BaseAgent(ABC):
 1. **f-string 里的 `{}`**：`f"""... {"summary": ...} ..."""` 会把花括号当替换字段 → `ValueError: Invalid format specifier`。含 JSON 示例的 prompt 别用 f-string，用 `AI_META_RULES_PROMPT + """..."""` 拼接（或 `{{ }}` 转义）。
 2. **`any()` 要可迭代**：`any(x in {...})` 里 `in` 已是 bool，`any(bool)` → `TypeError: 'bool' object is not iterable`；直接写 `x in {...}`。
 3. **`dict.get` 字段名对齐**：input_data 用 `github_issue_id`，代码里却取 `number` → 拼出 "Issue #None"。
+
+---
+
+## P5 结构化分析（持久化与分析历史）
+
+### K37. 为什么要持久化分析结果？
+
+P4 的 `/analyze` 是"一次性"的：调一次 LLM，把 JSON 返回给客户端，**什么都没留下**。问题：
+
+- **贵且慢**：每次都重新调模型（token 花钱、等几秒），刷新页面就丢了；
+- **不可追溯**：昨天分析出的结论是什么？当时为什么这么判？无从查证；
+- **不可对比**：换了 prompt / 换了模型 / 换了 Issue 内容，无法比较前后差异；
+- **不可审计**：AI 给出的建议进了团队流程，总得留个"谁在什么输入下说了什么"的底。
+
+**持久化的本质是把一次分析变成一条"快照记录"**：调用一次 = 往 `analysis_results` 表插一行。之后的查询、历史、对比、评测都建立在这张表上（P9 评测也会读它）。
+
+### K38. JSON 列：把"会变的结构化数据"存进关系库
+
+`result_json`（模型输出）和 `input_snapshot`（输入快照）都是**嵌套 dict**，字段还会随 prompt/schema 演进（比如以后加 `evidence`）。如果拆成 15 个普通列：
+
+- 每改一次 schema 就要改表结构（SQLite 改列很麻烦，`create_all` 也不会升级旧表，K 第 300 行踩过的坑）；
+- 很多字段是可选/嵌套列表，拆列既丑又松。
+
+所以用 SQLAlchemy 的 **`JSON` 列类型**：
+
+```python
+from sqlalchemy import JSON
+result_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+```
+
+- 写入时 SQLAlchemy 自动把 dict `json.dumps` 成文本；读出时自动 `json.loads` 回 dict，Python 侧始终拿到 dict；
+- SQLite 没有原生 JSON 类型，实际存成 TEXT，但行为一致；以后换 PostgreSQL 就是真正的 JSONB。
+
+**权衡**：schema 校验交给应用层的 Pydantic（写入前已经校验过），数据库不保证 JSON 内部字段；想按 JSON 内部字段高效查询/建索引也更麻烦。所以这张表只把**需要按列查询/过滤的字段**（target_type、target_id、analysis_type、created_at）提升为普通列，其余塞进 JSON。
+
+### K39. 快照（snapshot）+ model_name：可复现与可审计
+
+- `input_snapshot`：**把当时真正喂给 Agent 的 `input_data + context` 原样存下来**。因为 Issue 的标题/状态以后可能被改、被同步覆盖，事后再看数据库里的 Issue 已经不是当时的输入了；而且排查"为什么模型这么判"必须看当时的输入。
+- `result_json`：当时模型的输出（或规则兜底结果），原样存。
+- `model_name`：当时用的模型名（`llm.model`），以后换模型可对比效果。
+- `created_at`：`server_default=func.now()`，数据库落库时填时间（复习 K14）。
+
+这三个字段合起来回答一个问题：**"在什么输入、用什么模型、在什么时间，得出了什么结论"**——这就是可复现、可审计。
+
+> 已知简化：本阶段 `model_name` 记的是配置的模型名；如果实际走了规则兜底，目前没单独标记（要标记需让 Agent 返回"来源"信息，后续可加）。
+
+### K40. 追加写（append-only）vs 覆盖更新（upsert）
+
+P3 同步 GitHub Issue 用的是 **upsert**（同一条更新、没有才插入，K24）——因为 Issue 是"实体"，只关心最新状态。
+
+分析结果相反，用 **append-only**：每分析一次就**新插一行**，永不覆盖。因为每条分析是"一次事件/一次快照"，历史本身就是价值。
+
+- 想拿"最新一次分析"？`order_by(AnalysisResult.created_at.desc()).first()`（或 `.limit(1)`）；
+- 想做"分析历史"？`order_by(...desc()).all()` 返回列表；
+- 不要试图把"最新分析"塞回 Issue 表的一列——那就丢掉了历史，也和 upsert 语义打架。
+
+### K41. 多态关联：target_type + target_id
+
+一张 `analysis_results` 表要同时服务未来的 Issue、PR、CI 分析（P7 多 Agent 都会产出分析结果），但不能给每类对象建一张表（`issue_analyses`、`pr_analyses`……）。参照项目的做法：
+
+| 字段 | 作用 |
+|---|---|
+| `target_type` | 分析对象类型：`"issue"` / 未来 `"pull_request"` / `"workflow_run"` |
+| `target_id` | 分析对象 id（本阶段存 `str(issue.github_issue_id)`） |
+| `analysis_type` | 分析种类：`"issue_analysis"` / 未来 `"pr_review"` …（方便同一对象有多种分析） |
+
+- **为什么 target_id 用字符串**：多态关联要求它能装下不同对象的 id（Issue 是整数、以后 PR/CI 可能是 UUID），字符串最通用，也避免"UUID 列收到 str/int"的类型坑（K 第 295 行）。
+- **代价**：没有数据库级外键（`ForeignKey` 指向不了"好几张表"），对象删除后孤儿记录要应用层清理（参照项目删除仓库时手动删）。这是"一张通用表 vs 强约束"的经典取舍。
+- 查询某 Issue 的历史必须**两个条件都带**：`target_type == "issue"` 且 `target_id == str(issue_id)`，只按 target_id 可能撞到别的类型。
+
+### K42. 资源化的响应：返回 `analysis_id`
+
+`POST /api/issues/{issue_id}/analyze` 原来是直接返回分析结果 dict；P5 改成：
+
+```json
+{ "analysis_id": "uuid", "result": { ...原 IssueAnalysisOutput... } }
+```
+
+- 这是 REST 的常见习惯：**创建了一个资源，就把它的 id 返回**，客户端之后能用它查详情、做跳转、引用（类似 POST /repos 返回仓库 id）。
+- 响应 schema 用 `IssueAnalysisResponse(analysis_id, result: IssueAnalysisOutput)` 表达；`result` 虽然库里是 JSON dict，返回时仍用 Pydantic 校验一遍，保证接口契约不变。
+- 注意这是**破坏性变更**：P4 的返回是平铺的 11 个字段，现在多包了一层；相关验证脚本/前端要跟着改。
+
+另：**新增一张表是 `create_all` 安全的**——启动时只建缺失的表，不会动已有 `repositories` / `issues`（只有"改已有表的列"才需要删库重来或 Alembic，见 P3 的踩坑）。
+
+### K43. P5 实战踩坑：SQLAlchemy filter 的 `and`、JSON 列、router 注册
+
+1. **`.filter()` 里不能写 Python `and`**：
+   ```python
+   # 错：A == "issue" 返回 BinaryExpression，Python 的 and 会先 bool() 它
+   .filter(AnalysisResult.target_type == "issue" and AnalysisResult.target_id == str(issue_id))
+   # 对：多条件用逗号分隔（SQLAlchemy 自动 AND），或 from sqlalchemy import and_
+   .filter(AnalysisResult.target_type == "issue", AnalysisResult.target_id == str(issue_id))
+   ```
+   报错：`TypeError: Boolean value of this clause is not defined`。原因：`==` 被 SQLAlchemy 重载成"生成 SQL 表达式"，表达式对象**故意不支持 `__bool__`**，防止你把 Python 逻辑和 SQL 逻辑混用。`or` 不能用逗号，要写 `or_(cond1, cond2)`。
+
+2. **`default=dict` 只兜底不报错**：构造 `AnalysisResult(...)` 漏传 `result_json`，SQLAlchemy 插入时自动填 `{}`、`model_name` 填 `None`——接口 200 看似成功，但数据是空的；历史接口拿 `{}` 去校验 `IssueAnalysisOutput` 才会炸 `ResponseValidationError`。ORM 字段该传的要传齐（`result_json=analysis`、`model_name=issue_agent.llm.model`）。
+
+3. **`JSON` 列读出就是 dict**：SQLAlchemy 已自动 `json.loads`，再手写 `json.loads(obj.result_json)` 会对 dict 调 `json.loads` → `TypeError`；直接返回 ORM 对象、靠 `AnalysisResultResponse(from_attributes=True)` 序列化即可。
+
+4. **router 注册要对上对象**：`app.include_router(analyses.router, prefix="/api/analyses")` 别写成 `issues.router`——写错不会报错，只是新路由没挂上，请求会落到别的前缀相同的路由上（如 `/api/analyses/{uuid}` 撞到 issues 的 `int` 参数路由 → 422）。
+
+5. **类型注解 vs `response_model`**：运行时 FastAPI 用 `response_model` 校验/序列化，函数返回注解写错不报错，但会误导阅读者与类型检查器——两处保持一致。
+
+6. **`target_id` 统一 `str(...)`**：模型声明 `Mapped[str]`，写库/过滤都用 `str(issue.github_issue_id)`，别混 int（SQLite 动态类型可能"碰巧能用"，换 PostgreSQL 就报类型错）。

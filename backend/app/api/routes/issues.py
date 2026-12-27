@@ -12,10 +12,10 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.db.models import Issue, Repository
+from app.db.models import Issue, Repository, AnalysisResult
 from app.db.session import get_db
 from app.schemas.issues import IssueResponse
-from app.schemas.analysis import IssueAnalysisOutput
+from app.schemas.analyses import AnalysisResultResponse, IssueAnalysisResponse
 from app.services.agents.issue_agent import IssueAgent
 
 
@@ -47,10 +47,10 @@ def get_issue(issue_id: int, db: Session = Depends(get_db)) -> IssueResponse:
     return issue
 
 
-@router.post("/{issue_id}/analyze", response_model=IssueAnalysisOutput)
+@router.post("/{issue_id}/analyze", response_model=IssueAnalysisResponse)
 async def analyze_issue(
     issue_id: int, db: Session = Depends(get_db)
-) -> IssueAnalysisOutput:
+) -> IssueAnalysisResponse:
     """分析单条 Issue：POST /api/issues/{issue_id}/analyze。
 
     用 async def 是因为内部要 await IssueAgent.run（LLM 网络调用，K25）。
@@ -76,4 +76,50 @@ async def analyze_issue(
     # 创建 Agent 并运行：内部会调 LLM，失败自动回落规则兜底（P4）
     issue_agent = IssueAgent()
     analysis = await issue_agent.run(input_data, context)
-    return analysis
+
+    # 把这次分析落成一条快照记录（P5，K37-K39）：
+    # - target_type/target_id：多态关联，标明"分析的是哪类对象的哪个 id"（K41）
+    # - input_snapshot：当时真正喂给 Agent 的输入+上下文，事后可复现/审计
+    # - result_json：分析结果 dict，存进 JSON 列（K38）
+    # - model_name：当时用的模型名，换模型后方便对比效果
+    analysis_result = AnalysisResult(
+        target_type="issue",
+        target_id=str(issue.github_issue_id),  # 模型声明是 str，统一转字符串（K43）
+        analysis_type="issue_analysis",
+        input_snapshot={"issue": input_data, "context": context},
+        result_json=analysis,
+        model_name=issue_agent.llm.model,
+    )
+    db.add(analysis_result)  # 登记待插入
+    db.commit()  # 真正写入数据库
+    db.refresh(analysis_result)  # 刷新：拿到数据库生成的 id/created_at 等字段
+    # 返回 {analysis_id, result}：创建了资源就把 id 带回去，客户端可用来查详情/历史（K42）
+    return IssueAnalysisResponse(analysis_id=analysis_result.id, result=analysis)
+
+
+@router.get("/{issue_id}/analyses", response_model=list[AnalysisResultResponse])
+def get_issue_analyses(
+    issue_id: int, db: Session = Depends(get_db)
+) -> list[AnalysisResultResponse]:
+    """查询某条 Issue 的全部分析历史：GET /api/issues/{issue_id}/analyses。
+
+    issue_id —— Issue 主键 github_issue_id（int），非法数字自动 422。
+    返回该 Issue 的所有分析记录，按 created_at 倒序（最新在前）；没有历史返回 [] 不报错。
+    """
+    # 先确认 Issue 存在：不存在返回 404（与 analyze 接口保持一致）
+    issue = db.get(Issue, issue_id)
+    if issue is None:
+        raise HTTPException(status_code=404, detail="issue不存在")
+    # 多态关联表必须两个条件都带：target_type 限定类型，target_id 限定具体对象（K41）。
+    # 注意多个条件用逗号分隔（SQLAlchemy 自动 AND），不能用 Python 的 and（K43）。
+    issue_analyses = (
+        db.query(AnalysisResult)
+        .filter(
+            AnalysisResult.target_type == "issue",
+            AnalysisResult.target_id == str(issue_id),
+        )
+        .order_by(AnalysisResult.created_at.desc())  # 追加写表：最新分析排最前（K40）
+        .all()
+    )
+    # 直接返回 ORM 对象列表，由 AnalysisResultResponse 的 from_attributes 序列化
+    return issue_analyses
